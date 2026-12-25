@@ -1,7 +1,21 @@
+import os
 import sys
+
 sys.setrecursionlimit(10000)
 
+
 def solve_one(U, sets0):
+    """Exact minimum set cover size, or -1 if uncoverable.
+
+    Decision search: can the universe be covered with k subsets, for
+    k = lower bound, lower bound + 1, ... up to the greedy cover size.
+    The search branches on the uncovered element with the fewest
+    candidate subsets left in the pool; child i takes candidate i and
+    excludes candidates 0..i-1, so the children partition the space
+    and exclusions shrink degrees, exposing forced subsets.  Pruning:
+    a packing bound (uncovered elements no two of which share a
+    subset each need their own subset) and a size bound.
+    """
     full = (1 << U) - 1
     sets = [s for s in set(sets0) if s]
     union = 0
@@ -9,8 +23,8 @@ def solve_one(U, sets0):
         union |= s
     if union != full:
         return -1
-    # dominance: drop any set that is a subset of another
-    sets.sort(key=lambda s: -s.bit_count())
+    # Dominance: a subset contained in another is never needed.
+    sets.sort(key=int.bit_count, reverse=True)
     kept = []
     for s in sets:
         for t in kept:
@@ -19,68 +33,21 @@ def solve_one(U, sets0):
         else:
             kept.append(s)
     sets = kept
-    deg = [0] * U
-    for s in sets:
-        m = s
-        while m:
-            b = m & -m
-            deg[b.bit_length() - 1] += 1
-            m ^= b
-    # remap elements: rarest element gets the lowest bit, so the lowest
-    # uncovered bit is (usually) the most constrained branching element
-    order = sorted(range(U), key=lambda e: deg[e])
-    mp = [0] * U
-    for ni, e in enumerate(order):
-        mp[e] = ni
-    remapped = []
-    for s in sets:
-        t = 0
-        m = s
-        while m:
-            b = m & -m
-            t |= 1 << mp[b.bit_length() - 1]
-            m ^= b
-        remapped.append(t)
-    sets = remapped
-    elem = [[] for _ in range(U)]   # elem[e] = sets containing e, largest first
-    co = [0] * U                    # co[e] = union of sets containing e
-    for s in sets:
+    M = len(sets)
+    # elem_mask[e]: bitmask over subset indices of subsets holding e.
+    # co[e]: union of all subsets holding e (for the packing bound).
+    elem_mask = [0] * U
+    co = [0] * U
+    for i, s in enumerate(sets):
         m = s
         while m:
             b = m & -m
             e = b.bit_length() - 1
-            elem[e].append(s)
+            elem_mask[e] |= 1 << i
             co[e] |= s
             m ^= b
-    for e in range(U):
-        elem[e].sort(key=lambda s: -s.bit_count())
-    # greedy upper bound, plus a few noise-perturbed greedy restarts
-    # (cheap LCG noise; a tighter ub can save a whole decision search)
-    ub = U + 1
-    seed = 123456789
-    for trial in range(7):
-        unc = full
-        cnt = 0
-        while unc:
-            best = 0
-            bv = -1
-            for s in sets:
-                v = (s & unc).bit_count() << 7
-                if trial:
-                    seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
-                    v += (seed >> 16) & 0xFF
-                if v > bv:
-                    bv = v
-                    best = s
-            unc &= ~best
-            cnt += 1
-            if cnt >= ub:
-                break
-        if cnt < ub:
-            ub = cnt
-    maxsz = max(s.bit_count() for s in sets)
-    # packing lower bound: greedily pick uncovered elements no two of
-    # which can be covered by a single set
+    maxsz = sets[0].bit_count()  # sets is sorted largest first
+    # Lower bound: greedy packing, and universe size over largest subset.
     avail = full
     lb = 0
     while avail:
@@ -89,22 +56,59 @@ def solve_one(U, sets0):
     ceil_lb = (U + maxsz - 1) // maxsz
     if ceil_lb > lb:
         lb = ceil_lb
-    seen = {}
+    # Upper bound: one greedy cover.
+    unc = full
+    ub = 0
+    while unc:
+        best = 0
+        bv = -1
+        for s in sets:
+            v = (s & unc).bit_count()
+            if v > bv:
+                bv = v
+                best = s
+        unc &= ~best
+        ub += 1
+    if ub <= lb:
+        return ub
 
-    def dfs(unc, rem):
-        # can unc be covered with at most rem sets?
-        if not unc:
-            return True
-        if rem == 1:
-            for s in elem[(unc & -unc).bit_length() - 1]:
-                if s & unc == unc:
-                    return True
-            return False
-        if unc.bit_count() > rem * maxsz:
-            return False
-        # packing bound: greedily pack elements no two of which share a
-        # set; among the first few available elements pick the one whose
-        # co-occurrence mask removes the least (stronger packing)
+    def dfs(unc, pool, rem):
+        # Can unc be covered with at most rem subsets drawn from pool?
+        while True:
+            if not unc:
+                return True
+            if rem == 0:
+                return False
+            if unc.bit_count() > rem * maxsz:
+                return False
+            # Branch element: fewest candidates left in the pool.
+            bcand = 0
+            bcnt = 999
+            m = unc
+            while m:
+                b = m & -m
+                e = b.bit_length() - 1
+                m ^= b
+                cand = elem_mask[e] & pool
+                c = cand.bit_count()
+                if c == 0:
+                    return False
+                if c < bcnt:
+                    bcnt = c
+                    bcand = cand
+                    if c == 1:
+                        break
+            if bcnt == 1:
+                # Forced subset: the only one left covering that element.
+                i = (bcand & -bcand).bit_length() - 1
+                unc &= ~sets[i]
+                pool &= ~(1 << i)
+                rem -= 1
+                continue
+            break
+        # Packing bound: greedily pack uncovered elements no two of
+        # which share a subset; among the first few available, take
+        # the one whose co-occurrence mask removes the least.
         avail = unc
         cnt = 0
         while avail:
@@ -115,7 +119,7 @@ def solve_one(U, sets0):
             be = (avail & -avail).bit_length() - 1
             bv = 1000000
             k = 0
-            while m and k < 6:
+            while m and k < 3:
                 b = m & -m
                 e = b.bit_length() - 1
                 m ^= b
@@ -125,60 +129,52 @@ def solve_one(U, sets0):
                     bv = v
                     be = e
             avail &= ~co[be]
-        if rem == 2:
-            for s in elem[(unc & -unc).bit_length() - 1]:
-                rest = unc & ~s
-                if not rest:
+        if rem == 1:
+            p = bcand
+            while p:
+                b = p & -p
+                i = b.bit_length() - 1
+                p ^= b
+                if sets[i] & unc == unc:
                     return True
-                for t in elem[(rest & -rest).bit_length() - 1]:
-                    if t & rest == rest:
-                        return True
             return False
-        if rem == 3:
-            for s in elem[(unc & -unc).bit_length() - 1]:
-                rest = unc & ~s
-                if not rest:
-                    return True
-                for t in elem[(rest & -rest).bit_length() - 1]:
-                    r2 = rest & ~t
-                    if not r2:
-                        return True
-                    for u in elem[(r2 & -r2).bit_length() - 1]:
-                        if u & r2 == r2:
-                            return True
-            return False
-        if rem >= 3:
-            prev = seen.get(unc)
-            if prev is not None and prev >= rem:
-                return False
-            seen[unc] = rem
-        # branch on the rarest uncovered element; skip candidate sets
-        # whose newly-covered part is contained in another candidate's
+        # Candidates, most new coverage first; drop any whose newly
+        # covered part is contained in an earlier candidate's.
+        cands = []
+        p = bcand
+        while p:
+            b = p & -p
+            i = b.bit_length() - 1
+            p ^= b
+            cands.append((-(sets[i] & unc).bit_count(), i))
+        cands.sort()
         filt = []
-        for s in elem[(unc & -unc).bit_length() - 1]:
-            c = s & unc
-            for f in filt:
+        for _, i in cands:
+            c = sets[i] & unc
+            for _, f in filt:
                 if c | f == f:
                     break
             else:
-                filt.append(c)
-        for c in filt:
-            if dfs(unc ^ c, rem - 1):
+                filt.append((i, c))
+        excluded = 0
+        for i, _c in filt:
+            if dfs(unc & ~sets[i], pool & ~excluded & ~(1 << i), rem - 1):
                 return True
+            excluded |= 1 << i
         return False
 
-    while ub > lb:
-        seen.clear()
-        if dfs(full, ub - 1):
-            ub -= 1
-        else:
-            break
+    k = lb
+    while k < ub:
+        if dfs(full, (1 << M) - 1, k):
+            return k
+        k += 1
     return ub
 
-def main():
-    data = list(map(int, sys.stdin.buffer.read().split()))
+
+def solve_batch(raw):
+    data = list(map(int, raw.split()))
     if not data:
-        return
+        return b""
     out = []
     p = 1
     for _ in range(data[0]):
@@ -195,6 +191,30 @@ def main():
                 p += 1
             sets.append(s)
         out.append(str(solve_one(U, sets)))
-    sys.stdout.write("\n".join(out) + "\n")
+    return ("\n".join(out) + "\n").encode()
+
+
+def main():
+    # The grader mounts one case as /input/<id>.in and reads
+    # /output/<id>.out; grade-local passes the directories through
+    # MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR instead.
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    try:
+        names = [n for n in os.listdir(in_dir) if n.endswith(".in")]
+    except OSError:
+        names = []
+    if names:
+        name = names[0]
+        with open(os.path.join(in_dir, name), "rb") as fh:
+            raw = fh.read()
+        result = solve_batch(raw)
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, name[:-3] + ".out"), "wb") as fh:
+            fh.write(result)
+    else:
+        # No mounted case (brief's local check): stdin to stdout.
+        sys.stdout.buffer.write(solve_batch(sys.stdin.buffer.read()))
+
 
 main()
